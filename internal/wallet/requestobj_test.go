@@ -19,11 +19,14 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/eudi-dev/eudi-dev/v3/internal/format"
@@ -657,5 +660,46 @@ func TestMakeFetchRequestURI_EncryptedRequestObjectWithoutContentTypeWarns(t *te
 	entry := findLogEntry(wallet.GetLog(), "request_object_content_type")
 	if entry == nil || entry.Severity != severityWarning || !contains(entry.Detail, "RFC 7519 §5.2") {
 		t.Fatalf("missing cty warning, got %+v", entry)
+	}
+}
+
+func TestFederationRequestURIGuards(t *testing.T) {
+	const id = "openid_federation:https://rp.example"
+	jar := makeTestJWT(map[string]any{"alg": "ES256", "typ": format.TypeRequestObject}, map[string]any{"client_id": id, "nonce": "fetched", "response_type": "vp_token"})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/oauth-authz-req+jwt")
+		_, _ = w.Write([]byte(jar))
+	}))
+	defer srv.Close()
+	w := generateTestWallet(t)
+	opts := NewServer(w, 0, nil).parseOpts
+	q := url.Values{"request_uri": {srv.URL}, "client_id": {id}}
+	if req, err := oid4vp.ParseRequest(q, opts); err != nil || req.Nonce != "fetched" || calls.Load() != 1 {
+		t.Fatalf("disabled: %v, fetches=%d", err, calls.Load())
+	}
+	w.OpenIDFederation = true
+	for _, values := range []url.Values{
+		{"client_id": {"native", id}}, {"client_id": {"native"}, "request": {"bad", jar}},
+	} {
+		values.Set("request_uri", srv.URL)
+		if req, err := oid4vp.ParseRequest(values, opts); err == nil || req != nil || !strings.Contains(err.Error(), "Federation request_uri") {
+			t.Fatalf("expected pre-fetch refusal, got %v", err)
+		}
+	}
+	if raw, err := opts.FetchRequestURI(srv.URL, "post", id); err == nil || raw != "" || calls.Load() != 1 {
+		t.Fatalf("direct fetch: %v, fetches=%d", err, calls.Load())
+	}
+	if err := w.rejectFederationRequestURI(url.Values{"client_id": {"native"}, "request": {"bad"}}); err != nil {
+		t.Fatal(err)
+	}
+	req, err := oid4vp.ParseRequest(url.Values{"request_uri": {srv.URL}}, opts)
+	if err != nil || req.ClientID != id || req.RequestURI != srv.URL || calls.Load() != 2 {
+		t.Fatalf("ambiguous request: %v, fetches=%d", err, calls.Load())
+	}
+	out := w.evaluatePresentationRequest(req, presentationEntry{action: "presentation"})
+	if !errors.Is(out.invalid, errFederationDiagnosticOnly) || req.FederationSignatureVerified || out.refusal != nil {
+		t.Fatal("fetched request was not confined to diagnostics")
 	}
 }

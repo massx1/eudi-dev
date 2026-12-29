@@ -783,3 +783,46 @@ func TestTxCodeHint(t *testing.T) {
 		}
 	}
 }
+
+func TestBeforeRequestURIFetch(t *testing.T) {
+	const uri = "https://verifier.example/request"
+	q := url.Values{"request_uri": {uri}, "request_uri_method": {"post"}, "client_id": {"client"}}
+	blocked := errors.New("blocked")
+	for _, tc := range []struct {
+		name    string
+		guard   bool
+		refusal error
+	}{
+		{"absent", false, nil}, {"allowed", true, nil}, {"refused", true, blocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks, fetches := 0, 0
+			opts := ParseOptions{FetchRequestURI: func(dest, method, id string) (string, error) {
+				fetches++
+				if dest != uri || method != "post" || id != "client" || (tc.guard && checks != 1) {
+					t.Fatal("unexpected fetch or missing prior check")
+				}
+				return makeTestJWT(map[string]any{"alg": "ES256"}, map[string]any{"client_id": id, "nonce": "fetched"}), nil
+			}}
+			if tc.guard {
+				opts.BeforeRequestURIFetch = func(values url.Values) error {
+					checks++
+					if !reflect.DeepEqual(values, q) {
+						t.Fatal("missing outer parameters")
+					}
+					return tc.refusal
+				}
+			}
+			req, err := ParseAuthorizationParams(q, opts)
+			if tc.refusal != nil {
+				if !errors.Is(err, blocked) || req != nil || fetches != 0 || checks != 1 {
+					t.Fatalf("refusal: %v, checks=%d fetches=%d", err, checks, fetches)
+				}
+				return
+			}
+			if err != nil || fetches != 1 || req.Nonce != "fetched" || req.RequestURI != uri || req.RequestURIMethod != "post" {
+				t.Fatalf("request_uri parsing: %v, fetches=%d", err, fetches)
+			}
+		})
+	}
+}

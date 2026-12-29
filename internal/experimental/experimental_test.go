@@ -82,3 +82,25 @@ func TestFederationIsIndependentOfTransactionData(t *testing.T) {
 		t.Fatalf("unexpected effective features: %+v", effective)
 	}
 }
+
+func TestFederationEffectiveWarnings(t *testing.T) {
+	var s Settings
+	if len(s.Effective()) != 0 {
+		t.Fatal("experimental features enabled by default")
+	}
+	on, off := true, false
+	Patch{OpenIDFederation: &on, TransactionData: &on, DelegateSDJWT: &on}.Apply(&s)
+	if !s.Delegates() || len(s.Effective()) != 3 {
+		t.Fatal("expected all three features")
+	}
+	Patch{TransactionData: &off}.Apply(&s)
+	var out strings.Builder
+	Warn(&out, s.Effective())
+	if !strings.Contains(out.String(), "--openid-federation") || strings.Contains(out.String(), "--delegate-sd-jwt") {
+		t.Fatalf("effective warnings: %s", out.String())
+	}
+	Patch{OpenIDFederation: &off}.Apply(&s)
+	if len(s.Effective()) != 0 || !s.DelegateSDJWT {
+		t.Fatal("delegate switch should remain set but inactive")
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -582,5 +583,156 @@ func TestFederationDiagnosticFindings(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFederationTrustInputs(t *testing.T) {
+	f := newFederationFixture(t, nil)
+	anchor := f.config.TrustAnchors[0]
+	for _, tc := range []struct {
+		name   string
+		change func(*FederationConfig)
+	}{
+		{"missing origin", func(c *FederationConfig) { c.AllowedOrigins = nil }},
+		{"origin with path", func(c *FederationConfig) { c.AllowedOrigins = []string{anchor.EntityID} }},
+		{"invalid port", func(c *FederationConfig) { c.AllowedOrigins = []string{"https://example.org:65536"} }},
+		{"unauthorized anchor", func(c *FederationConfig) { c.AllowedOrigins = []string{"https://example.org"} }},
+		{"missing anchor", func(c *FederationConfig) { c.TrustAnchors = nil }},
+		{"duplicate anchor", func(c *FederationConfig) { c.TrustAnchors = []federation.TrustAnchor{anchor, anchor} }},
+		{"empty CA", func(c *FederationConfig) { c.TLSCAPEM = []byte(" ") }},
+		{"malformed PEM", func(c *FederationConfig) { c.TLSCAPEM = []byte("not PEM") }},
+		{"invalid DER", func(c *FederationConfig) {
+			c.TLSCAPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("invalid")})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := f.config
+			tc.change(&c)
+			if v, err := NewFederationVerifier(c); err == nil || v != nil {
+				t.Fatal("accepted invalid trust configuration")
+			}
+		})
+	}
+	badOps := federationPublicJWK(t, "ta", f.anchor.key)
+	badOps["key_ops"] = "verify"
+	for name, raw := range map[string]json.RawMessage{
+		"invalid JSON":       json.RawMessage("{"),
+		"keys object":        json.RawMessage(`{"keys":{}}`),
+		"empty keys":         json.RawMessage(`{"keys":[]}`),
+		"unknown key":        json.RawMessage(`{"keys":[{}]}`),
+		"symmetric key":      federationJWKS(t, map[string]any{"kty": "oct", "k": format.EncodeBase64URL(make([]byte, 32))}),
+		"invalid operations": federationJWKS(t, badOps),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := f.config
+			c.TrustAnchors = []federation.TrustAnchor{{EntityID: anchor.EntityID, JWKS: raw}}
+			if v, err := NewFederationVerifier(c); err == nil || v != nil || !strings.Contains(err.Error(), "invalid keys for Federation trust anchor") {
+				t.Fatalf("expected invalid anchor keys, got %v", err)
+			}
+		})
+	}
+}
+
+func TestFederationRequestObjectRefusals(t *testing.T) {
+	f := newFederationFixture(t, nil)
+	v := f.verifier(t)
+	jar := f.requestObject(t, "jar", f.jarKey)
+	claims := map[string]any{"client_id": f.clientID}
+	for _, tc := range []struct{ name, id, raw, want string }{
+		{"other prefix", f.entityID(), jar, "expected an openid_federation"},
+		{"wildcard", f.clientID + "*", jar, "wildcards"},
+		{"anchor as verifier", openIDFederationPrefix + ":" + f.config.TrustAnchors[0].EntityID, jar, "direct Federation trust chain"},
+		{"malformed", f.clientID, "bad", "reading Federation Request Object"},
+
+		{"unsigned", f.clientID, makeTestJWT(map[string]any{"typ": format.TypeRequestObject, "alg": "none"}, claims), "supported signing algorithm"},
+		{"empty kid", f.clientID, signedRequestObject(t, map[string]any{"typ": format.TypeRequestObject, "alg": "ES256", "kid": ""}, claims, f.jarKey).Raw, "invalid key identifier"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := v.VerifyRequestObject(t.Context(), tc.id, tc.raw); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %s, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestFederationAmbiguousVerifierKeys(t *testing.T) {
+	f := newFederationFixture(t, func(f *federationFixture) {
+		delete(f.subordinate.claims, "metadata_policy")
+		keys := federationJWKS(t, federationPublicJWK(t, "jar", f.jarKey), federationPublicJWK(t, "jar", f.unattestedKey))
+		f.rp.claims["metadata"] = map[string]any{federationVerifierRole: map[string]any{"jwks": keys}}
+	})
+	if err := f.verify(t, f.verifier(t)); err == nil || !strings.Contains(err.Error(), "ambiguous signing key") {
+		t.Fatalf("expected ambiguous verifier key refusal, got %v", err)
+	}
+}
+
+func TestFederationRevalidation(t *testing.T) {
+	f := newFederationFixture(t, nil)
+	req, err := ParseRequest(url.Values{"client_id": {f.clientID}, "request": {f.requestObject(t, "jar", f.jarKey)}}, oid4vc.ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := Checks{OpenIDFederation: true, FederationVerifier: f.verifier(t), Strict: true, ARF: true, HAIP: true}
+	_, err = ValidateAuthorizationRequest(checks, req)
+	var authenticated *AuthenticatedRefusal
+	if !req.FederationSignatureVerified || err == nil || errors.As(err, &authenticated) {
+		t.Fatalf("expected local profile refusal despite verified signature, got %v", err)
+	}
+	specs := map[string]bool{}
+	for _, finding := range findings.Of(err) {
+		specs[finding.Spec] = true
+	}
+	if !specs["ARF"] || !specs["HAIP 1.0"] {
+		t.Fatalf("missing profile findings: %v", specs)
+	}
+	checks.ARF, checks.HAIP = false, false
+	for _, tc := range []struct {
+		name   string
+		change func(*Request)
+	}{
+		{"by reference", func(r *Request) { r.RequestURI = f.server.URL + "/request" }},
+		{"browser", func(r *Request) { r.Source = SourceDCAPI }},
+		{"DC API mode", func(r *Request) { r.ResponseMode = "dc_api" }},
+		{"interactive", func(r *Request) { r.ResponseMode = "ia_post" }},
+		{"unsigned", func(r *Request) { r.RequestObject = nil; r.FullParams = nil }},
+		{"missing request parameter", func(r *Request) { r.FullParams = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := *req
+			tc.change(&current)
+			_, err := ValidateAuthorizationRequest(checks, &current)
+			if current.FederationSignatureVerified || err == nil || errors.As(err, &authenticated) || !strings.Contains(err.Error(), "signature was not verified") {
+				t.Fatalf("expected local diagnostic refusal, got %v", err)
+			}
+		})
+	}
+}
+
+func TestFederationRetainsRequestObjectFindings(t *testing.T) {
+	f := newFederationFixture(t, nil)
+	v := f.verifier(t)
+	for _, tc := range []struct{ name, id, want string }{
+		{"Federation", f.clientID, "requires typ"},
+		{"native", "x509_san_dns:rp.example", "x5c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := signedRequestObject(t, map[string]any{"typ": "JWT", "alg": "ES256"}, map[string]any{"client_id": tc.id, "response_type": "vp_token"}, f.jarKey)
+			req, err := ParseRequest(url.Values{"client_id": {tc.id}, "request": {obj.Raw}}, oid4vc.ParseOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, err := ValidateAuthorizationRequest(Checks{OpenIDFederation: true, FederationVerifier: v}, req)
+			if err != nil || req.FederationSignatureVerified {
+				t.Fatalf("expected debug findings, got %v", err)
+			}
+			var wrongType, client bool
+			for _, finding := range list {
+				wrongType = wrongType || strings.Contains(finding.Text, "Request Object has typ")
+				client = client || strings.Contains(finding.Text, tc.want)
+			}
+			if !wrongType || !client {
+				t.Fatalf("missing type or client finding: %v", list)
+			}
+		})
 	}
 }
